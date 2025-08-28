@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>流式工具链演示</title>
+<style>
+:root{
+  --bg:#f5f7fa;
+  --bubble:#fff;
+  --text:#333;
+  --accent:#4a90e2;
+  --border:#e5e5e5;
+  --meta:#666;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#181818;
+    --bubble:#2a2a2a;
+    --text:#e5e5e5;
+    --accent:#0a84ff;
+    --border:#333;
+    --meta:#aaa;
+  }
+}
+*{margin:0;padding:0;box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif;}
+body{height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);}
+.wrapper{max-width:600px;width:100%;height:100%;max-height:800px;display:flex;flex-direction:column;background:var(--bubble);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,.1);}
+.header{flex:0 0 60px;display:flex;align-items:center;padding:0 20px;font-size:18px;font-weight:600;border-bottom:1px solid var(--border);}
+.body{flex:1;padding:15px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;}
+.msg{display:flex;flex-direction:column;width:100%;}
+.msg.user{align-items:flex-end}
+.msg.assistant{align-items:flex-start}
+.bubble{max-width:70%;padding:10px 14px;border-radius:18px;font-size:15px;line-height:1.4;background:var(--bubble);border:1px solid var(--border);color:var(--text)}
+.user .bubble{background:var(--accent);color:#fff;border:none}
+.meta{font-size:11px;color:var(--meta);margin:2px 14px 0 14px;white-space:pre-wrap}
+.footer{flex:0 0 70px;border-top:1px solid var(--border);padding:0 15px;display:flex;align-items:center}
+.footer input{flex:1;border:1px solid var(--border);border-radius:20px;padding:8px 15px;font-size:15px;outline:none;background:var(--bubble);color:var(--text)}
+.footer button{margin-left:10px;border:none;background:var(--accent);color:#fff;border-radius:50%;width:36px;height:36px;font-size:18px;cursor:pointer}
+.loading{display:flex;align-items:center;justify-content:center;margin:5px 0}
+.loading span{width:6px;height:6px;background:#888;border-radius:50%;margin:0 2px;animation:loading 1.4s infinite ease-in-out}
+.loading span:nth-child(1){animation-delay:-.32s}
+.loading span:nth-child(2){animation-delay:-.16s}
+@keyframes loading{0%,80%,100%{transform:scale(0);opacity:.5}40%{transform:scale(1);opacity:1}}
+</style>
+</head>
+<body>
+<div class="wrapper">
+  <div class="header">流式工具链演示</div>
+  <div class="body" id="chatBody"></div>
+  <div class="footer">
+    <input id="input" placeholder="请输入消息…" autocomplete="off"/>
+    <button id="sendBtn">➤</button>
+  </div>
+</div>
+
+<script>
+const body = document.getElementById('chatBody');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('sendBtn');
+
+/* ---------- 工具函数 ---------- */
+function addBubble(text, who, meta=''){
+  const msg = document.createElement('div');
+  msg.className = 'msg ' + who;
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = text;
+  msg.appendChild(bubble);
+  if(meta){
+    const metaDiv = document.createElement('div');
+    metaDiv.className = 'meta';
+    metaDiv.textContent = meta;
+    msg.appendChild(metaDiv);
+  }
+  body.appendChild(msg);
+  body.scrollTop = body.scrollHeight;
+  return msg;
+}
+function addLoading(){
+  const el = document.createElement('div');
+  el.className = 'loading';
+  el.innerHTML = '<span></span><span></span><span></span>';
+  body.appendChild(el);
+  return el;
+}
+
+/* ---------- 发送 & 流式解析 ---------- */
+async function send(){
+  const text = input.value.trim();
+  if(!text) return;
+  addBubble(text, 'user');
+  input.value = '';
+  const loading = addLoading();
+
+  const resp = await fetch('http://127.0.0.1:8080/chat', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({query:text})
+  });
+  if(!resp.ok){ loading.remove(); addBubble('网络错误', 'assistant'); return; }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let totalMs = 0;
+  let totalTk = 0;
+
+  loading.remove();
+
+  while(true){
+    const {done, value} = await reader.read();
+    if(done) break;
+    buf += decoder.decode(value, {stream:true});
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for(const ln of lines){
+      const line = ln.trim();
+      if(!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+
+      /* 1. STEP 消息 */
+      if(payload.startsWith('[STEP]')){
+        try{
+          const step = JSON.parse(payload.slice(6));
+          const {type, details, duration, timestamp, tokens} = step;
+          let title = type;
+          let bodyText = '';
+          switch(type){
+            case 'query':
+              title = '用户问题';
+              bodyText = details.query;
+              break;
+            case 'tool_discovery':
+              title = '发现工具';
+              bodyText = '可用工具：' + (details.tools?.join(', ') || '');
+              break;
+            case 'llm_call':
+              title = 'LLM 调用';
+              bodyText = details?.input?.content || '';
+              break;
+            case 'tool_call':
+              title = `工具：${details?.tool || ''}`;
+              bodyText = JSON.stringify(details?.args || {}, null, 2) + '\n→ ' + JSON.stringify(details?.result || '');
+              break;
+            default:
+              bodyText = JSON.stringify(details, null, 2);
+          }
+          /* 累加统计 */
+          if(duration) totalMs += duration;
+          if(tokens) totalTk += tokens;
+          addBubble(bodyText, 'assistant',
+            `${duration || 0} ms · ${tokens || 0} tk · ${new Date(timestamp).toLocaleTimeString()}`);
+        }catch(e){/* ignore malformed */}
+      }
+
+      /* 2. FINAL 消息 */
+      else if(payload.startsWith('[FINAL]')){
+        try{
+          const final = JSON.parse(payload.slice(7));
+          const {total_duration, performance_metrics} = final;
+          const summary =
+`会话 ID：${final.session_id}
+总耗时：${(total_duration||0).toFixed(2)} s
+总 token：${performance_metrics?.total_tokens || 0}
+总费用：${performance_metrics?.token_cost || 0} 元
+工具调用次数：${performance_metrics?.tool_calls || 0}`;
+          addBubble(summary, 'assistant');
+        }catch(e){/* ignore */}
+      }
+
+      /* 3. 普通回答（兼容旧格式，无 STEP/FINAL 时） */
+      else if(payload){
+        addBubble(payload, 'assistant');
+      }
+    }
+  }
+}
+
+/* ---------- 事件绑定 ---------- */
+sendBtn.onclick = send;
+input.onkeydown = e => { if(e.key==='Enter'&&!e.shiftKey){ e.preventDefault(); send(); } };
+</script>
+</body>
+</html>
